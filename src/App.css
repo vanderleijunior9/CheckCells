@@ -1,0 +1,35 @@
+@import "tailwindcss" ;
+@plugin "daisyui";
+
+@theme {
+  --breakpoint-*: initial;
+  --breakpoint-sm: 640px;
+  --breakpoint-md: 768px;
+  --breakpoint-lg: 1024px;
+
+  --color-green-check: #027b5d;
+  --color-washed-white: #f0f4f8;
+  --color-washed-grey: #f0f4f8;
+}
+
+th {
+  font-weight: normal;
+}
+
+
+@layer components {
+  .all-\[unset\] {
+    all: unset;
+  }
+}
+
+
+hr.solid {
+  border-top: 1px solid #bbb;
+  margin-top: 24px;
+  margin-bottom: 24px;  
+  margin-left: 10px;
+  
+  width: 90%;
+}
+
