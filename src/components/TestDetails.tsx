@@ -9,7 +9,8 @@ import {
   Pause,
 } from "lucide-react";
 import { fetchTestComments, updateTestComments } from "../services/api";
-import { generateTestPDF } from "../services/pdfGenerator";
+import { generateTestPDF, generateTestPDFPreview } from "../services/pdfGenerator";
+import { getVideo } from "../services/videoStorageService";
 
 interface TestData {
   diagnosticianName: string;
@@ -21,6 +22,8 @@ interface TestData {
   days?: number;
   delution?: number;
   videoUrl?: string[]; // Array of video URLs
+  comments?: string; // Add this line
+  apiId?: string; // Store the actual API numeric ID for reliable updates
 }
 
 // interface TestResult {
@@ -48,6 +51,9 @@ const TestDetails = () => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const videoRef = React.useRef<HTMLVideoElement>(null);
+  const objectUrlsRef = React.useRef<string[]>([]); // Store object URLs for cleanup
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string>("");
+  const [loadingPdf, setLoadingPdf] = useState(false);
 
   useEffect(() => {
     // Try to get test data from sessionStorage first, then from location.state
@@ -60,6 +66,8 @@ const TestDetails = () => {
       const locationData = location.state as TestData;
       if (locationData) {
         setTestData(locationData);
+        // If apiId is already in locationData, we can use it immediately
+        // Otherwise, it will be set when we fetch full details
       } else {
         navigate("/all-tests");
       }
@@ -75,9 +83,15 @@ const TestDetails = () => {
           const testIdStr = String(testData.testId);
           let id = testIdStr;
 
-          if (testIdStr.startsWith("TEST-")) {
+          // Handle numeric IDs first, then prefixes (matching updateTestComments logic)
+          if (/^\d+$/.test(testIdStr)) {
+            // Already a pure numeric string - use directly (this is the API ID)
+            id = testIdStr;
+          } else if (testIdStr.startsWith("TEST-")) {
+            // Format: "TEST-000001" -> extract "1"
             id = testIdStr.replace("TEST-", "").replace(/^0+/, "") || "1";
           } else if (testIdStr.startsWith("TST-")) {
+            // Format: "TST-001" -> extract "1"
             id = testIdStr.replace("TST-", "").replace(/^0+/, "") || "1";
           }
 
@@ -97,7 +111,9 @@ const TestDetails = () => {
               volume: fullData.volume,
               days: fullData.days,
               delution: fullData.delution,
-              videoUrl: fullData.videoUrl, // Include videoUrl from API
+              videoUrl: fullData.videoUrl || [], // Include videoUrl from API, default to empty array if null/undefined
+              comments: fullData.comments || "", // Include comments from API
+              apiId: String(fullData.id), // Store/update the actual API ID for reliable updates
             }));
 
             console.log("📄 Test parameters loaded:", {
@@ -123,59 +139,210 @@ const TestDetails = () => {
   // Fetch videos from API
   useEffect(() => {
     const loadVideoDetails = async () => {
-      if (testData?.testId) {
-        try {
-          setLoadingVideos(true);
-          const testIdStr = String(testData.testId);
+      if (!testData?.testId) {
+        setVideos([]);
+        setLoadingVideos(false);
+        return;
+      }
 
-          // Check if videoUrl is available from the API
-          if (testData.videoUrl && testData.videoUrl.length > 0) {
-            console.log(`🎥 Using video URLs from API for test: ${testIdStr}`);
-            console.log(
-              `✅ Found ${testData.videoUrl.length} video URLs from API:`,
-              testData.videoUrl
-            );
-            setVideos(testData.videoUrl);
-          } else {
-            console.log(`⚠️ No video URLs found in API for test: ${testIdStr}`);
-            setVideos([]);
-          }
-        } catch (error) {
-          console.error("Failed to load video details:", error);
-        } finally {
-          setLoadingVideos(false);
+      try {
+        setLoadingVideos(true);
+        const testIdStr = String(testData.testId);
+
+        // Wait if videoUrl is not yet loaded from API (undefined means still loading)
+        if (testData.videoUrl === undefined) {
+          console.log(`⏳ Waiting for videoUrl to load for test: ${testIdStr}`);
+          // Keep loading state - don't set to false yet
+          return;
         }
+
+        // Handle null case - API returned null, treat as empty array
+        if (testData.videoUrl === null) {
+          console.log(`ℹ️ videoUrl is null for test: ${testIdStr} - treating as no videos`);
+          setVideos([]);
+          setLoadingVideos(false);
+          return;
+        }
+
+        // Normalize videoUrl - handle both array and string formats
+        let videoUrlArray: string[] = [];
+        
+        if (Array.isArray(testData.videoUrl)) {
+          videoUrlArray = testData.videoUrl;
+        } else if (typeof testData.videoUrl === 'string') {
+          // Handle case where API returns a single string or JSON string
+          try {
+            const parsed = JSON.parse(testData.videoUrl);
+            videoUrlArray = Array.isArray(parsed) ? parsed : [testData.videoUrl];
+          } catch {
+            videoUrlArray = testData.videoUrl ? [testData.videoUrl] : [];
+          }
+        }
+
+        console.log(`🔍 Video URL data for test ${testIdStr}:`, {
+          raw: testData.videoUrl,
+          type: typeof testData.videoUrl,
+          isArray: Array.isArray(testData.videoUrl),
+          normalizedArray: videoUrlArray,
+          arrayLength: videoUrlArray.length
+        });
+
+        // Check if videoUrl is available from the API
+        if (videoUrlArray.length > 0) {
+          console.log(`🎥 Loading videos for test: ${testIdStr}`);
+          console.log(
+            `✅ Found ${videoUrlArray.length} video references:`,
+            videoUrlArray
+          );
+
+          // Process video references - handle both local:// and external URLs
+          const videoUrls: string[] = [];
+          
+          for (const videoRef of videoUrlArray) {
+            // Ensure videoRef is a string and handle null/undefined
+            const ref = String(videoRef || '').trim();
+            
+            if (!ref) {
+              console.warn(`⚠️ Skipping empty video reference`);
+              continue; // Skip empty references
+            }
+            
+            if (ref.startsWith('local://')) {
+              // Extract videoId from local://{videoId} format
+              const videoId = ref.replace('local://', '');
+              
+              console.log(`🔍 Attempting to retrieve video from IndexedDB:`, {
+                fullReference: ref,
+                extractedVideoId: videoId,
+                testId: testIdStr,
+                videoIdFormat: videoId.includes('_video_') ? 'matches expected format' : 'unexpected format'
+              });
+              
+              try {
+                // Retrieve video blob from IndexedDB
+                const videoBlob = await getVideo(videoId);
+                
+                if (videoBlob) {
+                  // Create object URL from blob
+                  const objectUrl = URL.createObjectURL(videoBlob);
+                  videoUrls.push(objectUrl);
+                  objectUrlsRef.current.push(objectUrl); // Track for cleanup
+                  console.log(`✅ Retrieved video from IndexedDB: ${videoId} (size: ${videoBlob.size} bytes)`);
+                } else {
+                  console.warn(`⚠️ Video not found in IndexedDB: ${videoId}`);
+                  console.warn(`   This might happen if videos were recorded on a different browser/device`);
+                  console.warn(`   VideoId format: ${videoId}`);
+                  console.warn(`   Expected format: ${testIdStr}_video_timestamp_index`);
+                  // Skip missing videos - don't break the flow
+                }
+              } catch (error) {
+                console.error(`❌ Error retrieving video ${videoId}:`, error);
+                // Skip failed videos - continue with others
+              }
+            } else {
+              // External URL - use as-is
+              videoUrls.push(ref);
+              console.log(`✅ Using external video URL: ${ref}`);
+            }
+          }
+
+          setVideos(videoUrls);
+          
+          if (videoUrls.length === 0) {
+            console.warn(`⚠️ No videos could be loaded for test: ${testIdStr}`);
+            console.warn(`   Video references found: ${videoUrlArray.length}, but none could be loaded`);
+            console.warn(`   References:`, videoUrlArray);
+          } else {
+            console.log(`✅ Successfully loaded ${videoUrls.length} video(s) for test: ${testIdStr}`);
+          }
+        } else {
+          // videoUrlArray is empty - no videos in API
+          console.log(`ℹ️ No video URLs found in API for test: ${testIdStr}`);
+          console.log(`   videoUrl value:`, testData.videoUrl);
+          console.log(`   videoUrl type:`, typeof testData.videoUrl);
+          console.log(`   videoUrl is array:`, Array.isArray(testData.videoUrl));
+          console.log(`   normalized array length:`, videoUrlArray.length);
+          setVideos([]);
+        }
+      } catch (error) {
+        console.error("Failed to load video details:", error);
+        setVideos([]);
+      } finally {
+        setLoadingVideos(false);
       }
     };
 
     loadVideoDetails();
+
+    // Cleanup: Revoke object URLs when component unmounts or videos change
+    return () => {
+      objectUrlsRef.current.forEach(url => {
+        URL.revokeObjectURL(url);
+      });
+      objectUrlsRef.current = [];
+    };
   }, [testData?.testId, testData?.videoUrl]);
 
   // Fetch comments when testData is available
   useEffect(() => {
-    const loadComments = async () => {
-      if (testData?.testId) {
+    if (testData?.comments !== undefined) {
+      setComments(testData.comments || "");
+      setTempComments(testData.comments || "");
+      setLoadingComments(false);
+    } else if (testData?.testId) {
+      // Fallback to fetching if comments not in testData
+      const loadComments = async () => {
         try {
           setLoadingComments(true);
-          console.log("Loading comments for test:", testData.testId);
           const fetchedComments = await fetchTestComments(testData.testId);
-
-          const defaultComments = "Defaut comment -- api not working";
-          setComments(fetchedComments || defaultComments);
-          setTempComments(fetchedComments || defaultComments);
+          setComments(fetchedComments || "");
+          setTempComments(fetchedComments || "");
         } catch (error) {
           console.error("Failed to load comments:", error);
-          const defaultComments = "Defaut comment -- api not working";
-          setComments(defaultComments);
-          setTempComments(defaultComments);
+          setComments("");
+          setTempComments("");
         } finally {
           setLoadingComments(false);
         }
+      };
+      loadComments();
+    }
+  }, [testData]);
+
+  // Generate PDF preview when testData and comments are ready
+  useEffect(() => {
+    const generatePreview = async () => {
+      if (!testData || loadingDetails || loadingComments) return;
+      
+      try {
+        setLoadingPdf(true);
+        // Cleanup old blob URL before creating new one
+        if (pdfPreviewUrl) {
+          URL.revokeObjectURL(pdfPreviewUrl);
+        }
+        const previewUrl = generateTestPDFPreview(testData, {
+          comments: comments || undefined,
+        });
+        setPdfPreviewUrl(previewUrl);
+      } catch (error) {
+        console.error("Error generating PDF preview:", error);
+        setPdfPreviewUrl("");
+      } finally {
+        setLoadingPdf(false);
       }
     };
 
-    loadComments();
-  }, [testData]);
+    generatePreview();
+  }, [testData, comments, loadingDetails, loadingComments]);
+
+  // Cleanup PDF blob URL on unmount
+  useEffect(() => {
+    return () => {
+      if (pdfPreviewUrl) {
+        URL.revokeObjectURL(pdfPreviewUrl);
+      }
+    };
+  }, [pdfPreviewUrl]);
 
   // If no test data, redirect back
   if (!testData) {
@@ -192,16 +359,64 @@ const TestDetails = () => {
   };
 
   const handleSaveComments = async () => {
-    if (!testData?.testId) return;
+    if (!testData?.testId) {
+      alert("Error: Test ID is missing. Cannot save comments.");
+      return;
+    }
 
     try {
       setSavingComments(true);
-      await updateTestComments(testData.testId, tempComments);
+      
+      // Use apiId if available (most reliable), otherwise try to extract from testId
+      let idToUse = testData.apiId;
+      
+      // If apiId is not available, we need to fetch it first or extract it
+      if (!idToUse) {
+        console.warn("⚠️ apiId not available, attempting to extract from testId or fetch it");
+        
+        // Try to extract numeric ID from testId
+        const testIdStr = String(testData.testId);
+        if (/^\d+$/.test(testIdStr)) {
+          idToUse = testIdStr;
+        } else if (testIdStr.startsWith("TEST-")) {
+          idToUse = testIdStr.replace("TEST-", "").replace(/^0+/, "") || "1";
+        } else if (testIdStr.startsWith("TST-")) {
+          idToUse = testIdStr.replace("TST-", "").replace(/^0+/, "") || "1";
+        } else {
+          // User-provided string testId - we need the numeric ID
+          // Try to fetch it by searching for the test
+          throw new Error(
+            `Cannot save comments: Test ID "${testData.testId}" is not a valid API ID. ` +
+            `The numeric API ID is required. Please refresh the page and try again.`
+          );
+        }
+      }
+      
+      console.log("💾 Saving comments:", {
+        testId: testData.testId,
+        apiId: testData.apiId,
+        idToUse: idToUse,
+        commentsLength: tempComments.length
+      });
+      
+      await updateTestComments(idToUse, tempComments);
+      
+      // Update local state
       setComments(tempComments);
+      
+      // Also update testData to keep it in sync
+      setTestData((prev) => ({
+        ...prev!,
+        comments: tempComments,
+      }));
+      
       setIsEditingComments(false);
+      
+      console.log("✅ Comments saved successfully");
     } catch (error) {
-      console.error("Failed to save comments:", error);
-      alert("Failed to save comments. Please try again.");
+      console.error("❌ Failed to save comments:", error);
+      const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+      alert(`Failed to save comments: ${errorMessage}\n\nPlease try again or contact support if the problem persists.`);
     } finally {
       setSavingComments(false);
     }
@@ -350,15 +565,17 @@ const TestDetails = () => {
             </div>
 
             {/* Video Slideshow */}
-            {videos.length > 0 && (
-              <div className="bg-white p-6 rounded-lg shadow-sm">
+            {(videos.length > 0 || loadingVideos || (testData?.videoUrl && testData.videoUrl.length > 0)) && (
+              <div className="bg-white p-6 rounded-lg shadow-sm" data-video-section>
                 <div className="flex justify-between items-center mb-4">
                   <h2 className="text-xl font-semibold text-gray-900">
                     Test Videos
                   </h2>
-                  <span className="text-sm text-gray-500 bg-gray-100 px-3 py-1 rounded-full">
-                    {videos.length} {videos.length === 1 ? "video" : "videos"}
-                  </span>
+                  {videos.length > 0 && (
+                    <span className="text-sm text-gray-500 bg-gray-100 px-3 py-1 rounded-full">
+                      {videos.length} {videos.length === 1 ? "video" : "videos"}
+                    </span>
+                  )}
                 </div>
 
                 {loadingVideos ? (
@@ -368,7 +585,7 @@ const TestDetails = () => {
                       <span className="text-gray-500">Loading videos...</span>
                     </div>
                   </div>
-                ) : (
+                ) : videos.length > 0 ? (
                   <div className="space-y-4">
                     {/* Main Video Player */}
                     <div className="relative bg-black rounded-lg overflow-hidden">
@@ -518,6 +735,17 @@ const TestDetails = () => {
                       </div>
                     </div>
                   </div>
+                ) : (
+                  <div className="flex items-center justify-center py-12 bg-gray-50 rounded-lg">
+                    <div className="text-center">
+                      <p className="text-gray-500 mb-2">No videos available</p>
+                      <p className="text-sm text-gray-400">
+                        {testData?.videoUrl && testData.videoUrl.length > 0
+                          ? "Videos may have been recorded on a different device or browser."
+                          : "No video references found for this test."}
+                      </p>
+                    </div>
+                  </div>
                 )}
               </div>
             )}
@@ -575,8 +803,48 @@ const TestDetails = () => {
               </div>
             </div>
 
-            {/* Download Button */}
-            <div>
+            {/* Download Button with Video Previews */}
+            <div className="flex items-center gap-4 flex-wrap">
+              {/* Video Previews */}
+              {videos.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <span className="text-sm text-gray-600 font-medium">Videos:</span>
+                  <div className="flex gap-2">
+                    {videos.map((video, index) => (
+                      <div
+                        key={index}
+                        className="relative group cursor-pointer"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCurrentVideoIndex(index);
+                          // Scroll to video player section
+                          const videoSection = document.querySelector('[data-video-section]');
+                          if (videoSection) {
+                            videoSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                          }
+                        }}
+                      >
+                        <video
+                          src={video}
+                          className="w-16 h-12 object-cover rounded border-2 border-gray-200 hover:border-green-check transition-colors"
+                          preload="metadata"
+                          muted
+                        />
+                        <div className="absolute inset-0 bg-black/0 group-hover:bg-black/20 rounded transition-colors flex items-center justify-center">
+                          <div className="opacity-0 group-hover:opacity-100 transition-opacity">
+                            <Play size={16} className="text-white" fill="white" />
+                          </div>
+                        </div>
+                        <div className="absolute bottom-0 right-0 bg-black/70 text-white text-xs px-1 rounded-tl">
+                          {index + 1}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              
+              {/* Download Button */}
               <button
                 onClick={handleDownloadPDF}
                 className="bg-[#027b5d] text-[#eefffb] px-4 py-2 rounded-lg hover:bg-[#026b4d] transition-colors"
@@ -585,10 +853,33 @@ const TestDetails = () => {
               </button>
             </div>
 
-            {/* Test Results Details */}
-            <button className="flex justify-left items-center gap-2 text-[#0c0c0d] text-base border border-gray-300 rounded-lg px-4 py-2">
-              more details
-            </button>
+            {/* PDF Preview */}
+            <div className="bg-white p-6 rounded-lg">
+              <h2 className="text-xl font-semibold text-gray-900 mb-4">
+                PDF Preview
+              </h2>
+              {loadingPdf ? (
+                <div className="flex items-center justify-center py-12 bg-gray-50 rounded-lg">
+                  <div className="text-center">
+                    <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-green-check mx-auto mb-3"></div>
+                    <span className="text-gray-500">Generating PDF preview...</span>
+                  </div>
+                </div>
+              ) : pdfPreviewUrl ? (
+                <div className="border border-gray-300 rounded-lg overflow-hidden">
+                  <iframe
+                    src={pdfPreviewUrl}
+                    className="w-full"
+                    style={{ height: '800px' }}
+                    title="PDF Preview"
+                  />
+                </div>
+              ) : (
+                <div className="py-12 bg-gray-50 rounded-lg text-center text-gray-500">
+                  Failed to generate PDF preview
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>

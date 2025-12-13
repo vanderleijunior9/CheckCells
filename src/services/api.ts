@@ -11,6 +11,7 @@ interface TestData {
   days?: number;
   delution?: number;
   videoUrl?: string[]; // Array of video URLs
+  comments?: string; // Add this line
 }
 
 interface ApiParameter {
@@ -49,6 +50,8 @@ export const fetchTestData = async (): Promise<TestData[]> => {
       volume: item.volume,
       days: item.days,
       delution: item.delution,
+      comments: item.comments || "",
+      apiId: String(item.id), // Always include the numeric API ID for reliable updates
     }));
   } catch (error) {
     console.error("Error fetching test data:", error);
@@ -68,9 +71,18 @@ export const fetchTestDetails = async (testId: string): Promise<TestData> => {
     }
 
     const item: ApiParameter = await response.json();
+    
+    console.log("📥 Fetched test details from API:", {
+      testId: testId,
+      apiId: id,
+      videoUrl: item.videoUrl,
+      videoUrlType: typeof item.videoUrl,
+      isArray: Array.isArray(item.videoUrl),
+      videoUrlLength: Array.isArray(item.videoUrl) ? item.videoUrl.length : 'not an array'
+    });
 
     // Transform the API data to match our TestData structure
-    return {
+    const transformedData = {
       diagnosticianName: item.name,
       testId: item.testId || item.id,
       dateOfTest: item.dateOfTest || new Date().toLocaleDateString(),
@@ -79,7 +91,19 @@ export const fetchTestDetails = async (testId: string): Promise<TestData> => {
       volume: item.volume,
       days: item.days,
       delution: item.delution,
+      videoUrl: item.videoUrl || [], // Include videoUrl from API
     };
+    
+    console.log("📥 Transformed test details:", {
+      ...transformedData,
+      videoUrlInfo: {
+        count: Array.isArray(transformedData.videoUrl) ? transformedData.videoUrl.length : 0,
+        isArray: Array.isArray(transformedData.videoUrl),
+        references: transformedData.videoUrl
+      }
+    });
+    
+    return transformedData;
   } catch (error) {
     console.error("Error fetching test details:", error);
     throw error;
@@ -102,9 +126,21 @@ export const createTest = async (
       testType: testData.testType || "All parameters",
       status: testData.status || "Completed",
       videoUrl: testData.videoUrl || [], // Include video URLs array
+      comments: testData.comments || "", // Include comments
     };
 
-    console.log("Posting to API:", `${API_BASE_URL}/parameters`, parameterData);
+    console.log("📤 Posting to API:", `${API_BASE_URL}/parameters`);
+    console.log("📤 Video URL data being sent:", {
+      videoUrl: parameterData.videoUrl,
+      isArray: Array.isArray(parameterData.videoUrl),
+      arrayLength: parameterData.videoUrl.length,
+      type: typeof parameterData.videoUrl,
+      allReferences: parameterData.videoUrl,
+      allStartWithLocal: Array.isArray(parameterData.videoUrl) 
+        ? parameterData.videoUrl.every((ref: string) => typeof ref === 'string' && ref.startsWith('local://'))
+        : false
+    });
+    console.log("📤 Full parameter data:", parameterData);
 
     const response = await fetch(`${API_BASE_URL}/parameters`, {
       method: "POST",
@@ -123,10 +159,20 @@ export const createTest = async (
     }
 
     const item: ApiParameter = await response.json();
-    console.log("API Response:", item);
+    console.log("📥 API Response received:", item);
+    console.log("📥 Video URL data from API response:", {
+      videoUrl: item.videoUrl,
+      isArray: Array.isArray(item.videoUrl),
+      arrayLength: Array.isArray(item.videoUrl) ? item.videoUrl.length : 'not an array',
+      type: typeof item.videoUrl,
+      allReferences: item.videoUrl,
+      allStartWithLocal: Array.isArray(item.videoUrl) 
+        ? item.videoUrl.every((ref: string) => typeof ref === 'string' && ref.startsWith('local://'))
+        : false
+    });
 
     // Transform the API response back to TestData structure
-    return {
+    const transformedData = {
       diagnosticianName: item.name,
       testId: item.testId || `TEST-${String(item.id).padStart(6, "0")}`,
       dateOfTest: item.dateOfTest || new Date().toLocaleDateString(),
@@ -136,7 +182,19 @@ export const createTest = async (
       days: item.days,
       delution: item.delution,
       videoUrl: item.videoUrl || [], // Include video URLs in response
+      comments: item.comments || "", // Include comments in response
     };
+    
+    console.log("📥 Transformed test data:", {
+      ...transformedData,
+      videoUrlInfo: {
+        count: Array.isArray(transformedData.videoUrl) ? transformedData.videoUrl.length : 0,
+        isArray: Array.isArray(transformedData.videoUrl),
+        references: transformedData.videoUrl
+      }
+    });
+    
+    return transformedData;
   } catch (error) {
     console.error("Error creating test:", error);
     if (error instanceof TypeError && error.message.includes("fetch")) {
@@ -155,14 +213,22 @@ export const updateTestComments = async (
     // Convert to string if needed
     const testIdStr = String(testId);
 
-    // Extract the ID from the testId (e.g., "TEST-000001" -> "1" or "TST-001" -> "1")
+    // Extract the ID from the testId
+    // Priority: Use numeric ID directly if it's already a number
     let id = testIdStr;
 
-    if (testIdStr.startsWith("TEST-")) {
+    if (/^\d+$/.test(testIdStr)) {
+      // Already a pure numeric string - use directly (this is the API ID)
+      id = testIdStr;
+    } else if (testIdStr.startsWith("TEST-")) {
+      // Format: "TEST-000001" -> extract "1"
       id = testIdStr.replace("TEST-", "").replace(/^0+/, "") || "1";
     } else if (testIdStr.startsWith("TST-")) {
+      // Format: "TST-001" -> extract "1"
       id = testIdStr.replace("TST-", "").replace(/^0+/, "") || "1";
     }
+    // If it's a user-provided string (doesn't match above), id stays as testIdStr
+    // This may fail, but it's a fallback
 
     console.log("Updating comments for testId:", testIdStr, "-> API ID:", id);
     const response = await fetch(`${API_BASE_URL}/parameters/${id}`, {
@@ -174,14 +240,23 @@ export const updateTestComments = async (
     });
 
     if (!response.ok) {
+      let errorMessage = `Failed to update comments: ${response.status} ${response.statusText}`;
+      
       if (response.status === 404) {
-        throw new Error(
-          `Test ${testIdStr} not found (404) - cannot update comments`
-        );
+        errorMessage = `Test not found (404). The test ID "${testIdStr}" (API ID: ${id}) does not exist in the database.`;
+      } else {
+        // Try to get more details from the response
+        try {
+          const errorText = await response.text();
+          if (errorText) {
+            errorMessage = `Failed to update comments: ${errorText}`;
+          }
+        } catch (e) {
+          // If we can't read the error text, use the status message
+        }
       }
-      throw new Error(
-        `Failed to update comments: ${response.status} ${response.statusText}`
-      );
+      
+      throw new Error(errorMessage);
     }
 
     console.log("Comments updated successfully for testId:", testIdStr);

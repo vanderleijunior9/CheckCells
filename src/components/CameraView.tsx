@@ -3,6 +3,8 @@ import { useNavigate, useLocation } from "react-router-dom";
 import DriverClient from "../services/driverClient";
 import { useTest } from "../contexts/TestContext";
 import { useFormOptions } from "./FormOptionContext";
+import { createTest } from "../services/api";
+import { storeVideo } from "../services/videoStorageService";
 
 interface FormData {
   scientist?: string;
@@ -40,13 +42,14 @@ const CameraView = () => {
   const [connectionError, setConnectionError] = useState<string>("");
   const [isConnecting, setIsConnecting] = useState(true);
   const [isConnected, setIsConnected] = useState(false);
+  const [comments, setComments] = useState<string>("");
   
   // View count constants
   const MAX_VIEWS = 10;
   const MIN_VIEWS_PLAIN_SAMPLE = 2;
   
-  // Check if Plain Sample is selected
-  const isPlainSample = selectedOptions.includes("Plain Sample");
+  // Check if Plain Sample is selected (default to Plain Sample when nothing is selected)
+  const isPlainSample = selectedOptions.length === 0 || selectedOptions.includes("Plain Sample");
   const minViews = isPlainSample ? MIN_VIEWS_PLAIN_SAMPLE : 0;
 
   const connectToDriver = async () => {
@@ -466,34 +469,141 @@ const CameraView = () => {
       setSaveError("");
       setUploadStatus("Preparing to save test...");
 
-      // Validate form data
+      // Validate required fields
       if (!formData.scientist || !formData.testId) {
         throw new Error(
           "Missing required fields: Scientist name and Test ID are required"
         );
       }
 
+      // Validate that we have at least one video
+      if (acceptedVideos.length === 0) {
+        throw new Error("At least one video recording is required to save the test");
+      }
+
+      // Validate and convert numeric fields
+      const volume = formData.volume ? parseFloat(formData.volume) : undefined;
+      const days = formData.days ? parseInt(formData.days, 10) : undefined;
+      const dilution = formData.dilution ? parseFloat(formData.dilution) : undefined;
+
+      if (formData.volume && (isNaN(volume!) || volume! <= 0)) {
+        throw new Error("Volume must be a valid positive number");
+      }
+      if (formData.days && (isNaN(days!) || days! < 0)) {
+        throw new Error("Days must be a valid non-negative integer");
+      }
+      if (formData.dilution && (isNaN(dilution!) || dilution! <= 0)) {
+        throw new Error("Dilution must be a valid positive number");
+      }
+
+      // Store videos in IndexedDB and generate references
+      setUploadStatus("Storing videos...");
+      const videoReferences: string[] = [];
+      const baseTimestamp = Date.now(); // Use single timestamp for all videos in this batch
+      
+      console.log("📹 Storing videos to IndexedDB:", {
+        testId: formData.testId,
+        videoCount: acceptedVideos.length,
+        timestamp: baseTimestamp,
+        testIdFormat: typeof formData.testId
+      });
+      
+      for (let i = 0; i < acceptedVideos.length; i++) {
+        const blob = acceptedVideos[i];
+        // Generate unique ID: testId_video_timestamp_index
+        const videoId = `${formData.testId}_video_${baseTimestamp}_${i}`;
+        const videoReference = `local://${videoId}`;
+        
+        console.log(`📹 Storing video ${i + 1}/${acceptedVideos.length}:`, {
+          videoId: videoId,
+          videoReference: videoReference,
+          blobSize: blob.size,
+          blobType: blob.type,
+          videoIdFormat: videoId.includes('_video_') ? 'matches expected format' : 'unexpected format'
+        });
+        
+        try {
+          // Store video blob in IndexedDB
+          await storeVideo(videoId, blob);
+          
+          // Create reference string (local:// prefix indicates IndexedDB storage)
+          videoReferences.push(videoReference);
+          
+          console.log(`✅ Video ${i + 1} stored successfully:`, {
+            videoId: videoId,
+            reference: videoReference
+          });
+          
+          // Update progress
+          if (i < acceptedVideos.length - 1) {
+            setUploadStatus(`Storing video ${i + 1} of ${acceptedVideos.length}...`);
+          }
+        } catch (error) {
+          console.error(`❌ Error storing video ${i + 1}:`, error);
+          throw new Error(`Failed to store video ${i + 1}: ${error instanceof Error ? error.message : 'Unknown error'}`);
+        }
+      }
+      
+      console.log("📹 All video references generated:", {
+        count: videoReferences.length,
+        references: videoReferences,
+        allStartWithLocal: videoReferences.every(ref => ref.startsWith('local://'))
+      });
+
+      // Determine test type from selected options (default to Plain Sample when nothing is selected)
+      const testType = selectedOptions.length > 0 
+        ? selectedOptions.join(", ") 
+        : "Plain Sample";
+
+      // Prepare test data for API (using lightweight references instead of video data)
+      const testDataToSave = {
+        diagnosticianName: formData.scientist,
+        testId: formData.testId,
+        volume: volume,
+        days: days,
+        delution: dilution,
+        dateOfTest: new Date().toLocaleDateString(),
+        testType: testType,
+        status: "Completed",
+        videoUrl: videoReferences, // Contains references like "local://testId_video_timestamp_index"
+        comments: comments.trim() || "", // Include comments
+      };
+
       // Log summary of what was captured
       console.log("=== TEST CAPTURE SUMMARY ===");
       console.log("Form Data:", {
         scientist: formData.scientist,
         testId: formData.testId,
-        volume: formData.volume,
-        days: formData.days,
-        dilution: formData.dilution,
+        volume: volume,
+        days: days,
+        dilution: dilution,
+        testType: testType,
       });
       console.log(`Number of videos captured: ${acceptedVideos.length}`);
       console.log(`View count: ${recordedCount}`);
+      console.log("📤 Video URL data being sent to API:", {
+        videoUrl: testDataToSave.videoUrl,
+        isArray: Array.isArray(testDataToSave.videoUrl),
+        arrayLength: testDataToSave.videoUrl.length,
+        allReferences: testDataToSave.videoUrl,
+        allStartWithLocal: testDataToSave.videoUrl.every((ref: string) => ref.startsWith('local://'))
+      });
 
-      // Videos are stored locally in acceptedVideos state (no upload needed)
-      setUploadStatus("Test captured successfully!");
+      // Save to API
+      setUploadStatus("Saving test to database...");
+      const savedTest = await createTest(testDataToSave);
 
-      setTestActive(false); // Deactivate test mode before navigation
-      
-      // Navigate to all tests page after successful capture
+      console.log("Test saved successfully:", savedTest);
+      setUploadStatus("Test saved successfully!");
+
+      // Deactivate test mode before navigation
+      setTestActive(false);
+
+      // Navigate to all tests page after successful save
       setTimeout(() => {
         navigate("/all-tests");
-      }, 500);
+      }, 1000);
+
     } catch (error) {
       console.error("Error saving test:", error);
 
@@ -859,6 +969,34 @@ const CameraView = () => {
                 </div>
               </div>
             )}
+
+            {/* Comment Section */}
+            <div className="bg-white rounded-lg p-6 mb-6 shadow-sm border-2 border-blue-200">
+              <div className="flex items-start gap-3 mb-3">
+                <div className="text-2xl">💬</div>
+                <div className="flex-1">
+                  <h3 className="text-lg font-semibold text-gray-800 mb-1">
+                    Add Comments
+                  </h3>
+                  <p className="text-sm text-gray-600 mb-3">
+                    Please add any comments or notes about this test (recommended)
+                  </p>
+                </div>
+              </div>
+              <textarea
+                value={comments}
+                onChange={(e) => setComments(e.target.value)}
+                placeholder="Enter your comments here... (e.g., observations, notes, or special conditions)"
+                className="w-full px-4 py-3 border-2 border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-black bg-white resize-vertical min-h-[120px]"
+                rows={5}
+              />
+              {comments.trim().length === 0 && (
+                <div className="mt-2 flex items-center gap-2 text-amber-600 text-sm">
+                  <span>⚠️</span>
+                  <span>Comments are recommended to provide context for this test</span>
+                </div>
+              )}
+            </div>
 
             <div className="bg-blue-100 border border-blue-200 rounded-lg p-4 text-center">
               <p className="text-blue-800 font-medium">
