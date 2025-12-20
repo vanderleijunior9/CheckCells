@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useTest } from "../contexts/TestContext";
+import { useFormOptions } from "./FormOptionContext";
 
 interface FormField {
   id: string;
@@ -18,27 +19,30 @@ export const Newtestpage = () => {
       testId: "",
       volume: "",
       days: "",
-      dilution: "",
     }
   );
   const [error, setError] = useState(""); // error message
   const navigate = useNavigate();
   const { setTestActive } = useTest();
+  const { selectedOptions } = useFormOptions();
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const { id, value } = e.target;
 
     // Enforce validation for numeric fields
-    if (["volume", "days"].includes(id)) {
+    if (id === "volume") {
+      // Allow empty string or decimal numbers (allow digits and single decimal point)
+      const floatValue = value.replace(/[^0-9.]/g, "");
+      // Prevent multiple decimal points
+      const parts = floatValue.split(".");
+      const validFloat = parts.length > 2 
+        ? parts[0] + "." + parts.slice(1).join("")
+        : floatValue;
+      setForm((prev: any) => ({ ...prev, [id]: validFloat }));
+    } else if (id === "days") {
       // Allow empty string or only positive integers (remove non-digit characters)
       const integerValue = value.replace(/[^0-9]/g, "");
       setForm((prev: any) => ({ ...prev, [id]: integerValue }));
-    } else if (id === "dilution") {
-      // Allow integers and floats (digits and one decimal point)
-      const floatValue = value
-        .replace(/[^0-9.]/g, "")
-        .replace(/(\..*)\./g, "$1");
-      setForm((prev: any) => ({ ...prev, [id]: floatValue }));
     } else {
       setForm((prev: any) => ({ ...prev, [id]: value }));
     }
@@ -47,6 +51,12 @@ export const Newtestpage = () => {
   };
 
   const handleBeginTest = () => {
+    // Validate that exactly one parameter is selected
+    if (selectedOptions.length !== 1) {
+      setError("⚠️ Please select exactly one parameter before beginning the test.");
+      return;
+    }
+
     // check if any field is empty
     const emptyField = Object.entries(form).find(
       ([, val]) => (val as string).trim() === ""
@@ -56,21 +66,16 @@ export const Newtestpage = () => {
       return;
     }
 
-    // Validate that volume and days are valid integers, dilution is a valid number
-    const volume = parseInt(form.volume);
+    // Validate that volume is a valid float and days is a valid integer
+    const volume = parseFloat(form.volume);
     const days = parseInt(form.days);
-    const dilution = parseFloat(form.dilution);
 
     if (isNaN(volume) || volume <= 0) {
-      setError("⚠️ Volume must be a valid positive integer.");
+      setError("⚠️ Volume must be a valid positive number.");
       return;
     }
     if (isNaN(days) || days < 0) {
       setError("⚠️ Days must be a valid non-negative integer.");
-      return;
-    }
-    if (isNaN(dilution) || dilution <= 0) {
-      setError("⚠️ Dilution must be a valid positive number.");
       return;
     }
 
@@ -84,7 +89,6 @@ export const Newtestpage = () => {
       testId: "",
       volume: "",
       days: "",
-      dilution: "",
     });
     setError("");
   };
@@ -112,12 +116,6 @@ export const Newtestpage = () => {
       id: "days",
       label: "Days Since Previous Ejaculation",
       placeholder: "Enter number",
-      type: "text",
-    },
-    {
-      id: "dilution",
-      label: "Dilution",
-      placeholder: "Value (e.g., 1.5)",
       type: "text",
     },
   ];
@@ -154,7 +152,7 @@ export const Newtestpage = () => {
               onChange={handleChange}
               autoComplete="off"
               inputMode={
-                ["volume", "days", "dilution"].includes(field.id)
+                ["volume", "days"].includes(field.id)
                   ? "decimal"
                   : "text"
               }

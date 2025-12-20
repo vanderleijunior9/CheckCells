@@ -9,6 +9,16 @@ const TestCamera = () => {
   const streamInitializedRef = useRef<boolean>(false);
   const animationFrameIdRef = useRef<number | null>(null);
 
+  // Performance optimization refs
+  const canvasContextRef = useRef<CanvasRenderingContext2D | null>(null);
+  const isProcessingFrameRef = useRef(false);
+  const lastFrameTimeRef = useRef(0);
+  const pendingFrameRef = useRef<ImageBitmap | null>(null);
+  
+  // FPS constants
+  const TARGET_FPS = 30;
+  const FRAME_INTERVAL = 1000 / TARGET_FPS;
+
   const [connectionError, setConnectionError] = useState<string>("");
   const [isConnecting, setIsConnecting] = useState(true);
   const [isConnected, setIsConnected] = useState(false);
@@ -48,7 +58,7 @@ const TestCamera = () => {
         // Reset stream initialization flag
         streamInitializedRef.current = false;
 
-        // Set up frame callback to draw frames to canvas
+        // Set up frame callback to draw frames to canvas with performance optimizations
         driverClientRef.current.onFrame((bitmap) => {
           if (
             !bitmap ||
@@ -67,14 +77,11 @@ const TestCamera = () => {
             return;
           }
 
-          const canvas = canvasRef.current;
-          const ctx = canvas.getContext("2d", {
-            alpha: false,
-            desynchronized: true,
-          });
-
-          if (!ctx) {
-            // Close bitmap if we can't draw
+          const now = Date.now();
+          
+          // Throttle frames - only process if enough time has passed
+          if (now - lastFrameTimeRef.current < FRAME_INTERVAL) {
+            // Drop this frame to prevent queue buildup
             try {
               bitmap.close();
             } catch (e) {
@@ -83,41 +90,95 @@ const TestCamera = () => {
             return;
           }
 
-          // Set canvas size to match bitmap (only when size changes)
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-          }
-
-          // Draw bitmap to canvas immediately (synchronously) before bitmap is closed
-          try {
-            ctx.drawImage(bitmap, 0, 0);
-          } catch (error) {
-            console.error("Error drawing bitmap:", error);
-          } finally {
-            // Close bitmap after drawing
+          // If there's a pending frame, close it (drop old frames)
+          if (pendingFrameRef.current) {
             try {
-              bitmap.close();
+              pendingFrameRef.current.close();
             } catch (e) {
               // Ignore if already closed
             }
           }
 
-          // Initialize stream only once on first frame (can be async)
-          if (!streamInitializedRef.current && videoRef.current && canvas) {
-            // Cancel any pending stream initialization
-            if (animationFrameIdRef.current !== null) {
-              cancelAnimationFrame(animationFrameIdRef.current);
-            }
+          // Store this frame as pending
+          pendingFrameRef.current = bitmap;
 
-            // Use requestAnimationFrame just for stream setup to avoid blocking
-            animationFrameIdRef.current = requestAnimationFrame(() => {
-              if (!streamInitializedRef.current && canvasRef.current && videoRef.current) {
-                streamRef.current = canvasRef.current.captureStream(30); // 30 fps
-                if (videoRef.current) {
-                  videoRef.current.srcObject = streamRef.current;
+          // Process frame asynchronously to avoid blocking
+          if (!isProcessingFrameRef.current) {
+            isProcessingFrameRef.current = true;
+            lastFrameTimeRef.current = now;
+            
+            // Use requestAnimationFrame to defer drawing
+            requestAnimationFrame(() => {
+              const frameToProcess = pendingFrameRef.current;
+              pendingFrameRef.current = null;
+
+              if (!frameToProcess || !canvasRef.current) {
+                isProcessingFrameRef.current = false;
+                return;
+              }
+
+              const canvas = canvasRef.current;
+              
+              // Get or cache canvas context
+              let ctx = canvasContextRef.current;
+              if (!ctx) {
+                ctx = canvas.getContext("2d", {
+                  alpha: false,
+                  desynchronized: true,
+                  willReadFrequently: false, // Optimize for write-only operations
+                });
+                if (ctx) {
+                  canvasContextRef.current = ctx;
                 }
-                streamInitializedRef.current = true;
+              }
+
+              if (!ctx) {
+                try {
+                  frameToProcess.close();
+                } catch (e) {
+                  // Ignore if already closed
+                }
+                isProcessingFrameRef.current = false;
+                return;
+              }
+
+              // Only resize when size changes
+              if (canvas.width !== frameToProcess.width || canvas.height !== frameToProcess.height) {
+                canvas.width = frameToProcess.width;
+                canvas.height = frameToProcess.height;
+              }
+
+              // Draw bitmap
+              try {
+                ctx.drawImage(frameToProcess, 0, 0);
+              } catch (error) {
+                console.error("Error drawing bitmap:", error);
+              } finally {
+                try {
+                  frameToProcess.close();
+                } catch (e) {
+                  // Ignore if already closed
+                }
+                isProcessingFrameRef.current = false;
+              }
+
+              // Initialize stream only once on first frame
+              if (!streamInitializedRef.current && videoRef.current && canvas) {
+                // Cancel any pending stream initialization
+                if (animationFrameIdRef.current !== null) {
+                  cancelAnimationFrame(animationFrameIdRef.current);
+                }
+
+                // Use requestAnimationFrame just for stream setup to avoid blocking
+                animationFrameIdRef.current = requestAnimationFrame(() => {
+                  if (!streamInitializedRef.current && canvasRef.current && videoRef.current) {
+                    streamRef.current = canvasRef.current.captureStream(TARGET_FPS);
+                    if (videoRef.current) {
+                      videoRef.current.srcObject = streamRef.current;
+                    }
+                    streamInitializedRef.current = true;
+                  }
+                });
               }
             });
           }
@@ -168,7 +229,7 @@ const TestCamera = () => {
       // Reset stream initialization flag
       streamInitializedRef.current = false;
 
-      // Set up frame callback
+      // Set up frame callback with performance optimizations
       driverClientRef.current.onFrame((bitmap) => {
         if (
           !bitmap ||
@@ -187,14 +248,11 @@ const TestCamera = () => {
           return;
         }
 
-        const canvas = canvasRef.current;
-        const ctx = canvas.getContext("2d", {
-          alpha: false,
-          desynchronized: true,
-        });
-
-        if (!ctx) {
-          // Close bitmap if we can't draw
+        const now = Date.now();
+        
+        // Throttle frames - only process if enough time has passed
+        if (now - lastFrameTimeRef.current < FRAME_INTERVAL) {
+          // Drop this frame to prevent queue buildup
           try {
             bitmap.close();
           } catch (e) {
@@ -203,41 +261,95 @@ const TestCamera = () => {
           return;
         }
 
-        // Set canvas size to match bitmap (only when size changes)
-        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-          canvas.width = bitmap.width;
-          canvas.height = bitmap.height;
-        }
-
-        // Draw bitmap to canvas immediately (synchronously) before bitmap is closed
-        try {
-          ctx.drawImage(bitmap, 0, 0);
-        } catch (error) {
-          console.error("Error drawing bitmap:", error);
-        } finally {
-          // Close bitmap after drawing
+        // If there's a pending frame, close it (drop old frames)
+        if (pendingFrameRef.current) {
           try {
-            bitmap.close();
+            pendingFrameRef.current.close();
           } catch (e) {
             // Ignore if already closed
           }
         }
 
-        // Initialize stream only once on first frame (can be async)
-        if (!streamInitializedRef.current && videoRef.current && canvas) {
-          // Cancel any pending stream initialization
-          if (animationFrameIdRef.current !== null) {
-            cancelAnimationFrame(animationFrameIdRef.current);
-          }
+        // Store this frame as pending
+        pendingFrameRef.current = bitmap;
 
-          // Use requestAnimationFrame just for stream setup to avoid blocking
-          animationFrameIdRef.current = requestAnimationFrame(() => {
-            if (!streamInitializedRef.current && canvasRef.current && videoRef.current) {
-              streamRef.current = canvasRef.current.captureStream(30); // 30 fps
-              if (videoRef.current) {
-                videoRef.current.srcObject = streamRef.current;
+        // Process frame asynchronously to avoid blocking
+        if (!isProcessingFrameRef.current) {
+          isProcessingFrameRef.current = true;
+          lastFrameTimeRef.current = now;
+          
+          // Use requestAnimationFrame to defer drawing
+          requestAnimationFrame(() => {
+            const frameToProcess = pendingFrameRef.current;
+            pendingFrameRef.current = null;
+
+            if (!frameToProcess || !canvasRef.current) {
+              isProcessingFrameRef.current = false;
+              return;
+            }
+
+            const canvas = canvasRef.current;
+            
+            // Get or cache canvas context
+            let ctx = canvasContextRef.current;
+            if (!ctx) {
+              ctx = canvas.getContext("2d", {
+                alpha: false,
+                desynchronized: true,
+                willReadFrequently: false, // Optimize for write-only operations
+              });
+              if (ctx) {
+                canvasContextRef.current = ctx;
               }
-              streamInitializedRef.current = true;
+            }
+
+            if (!ctx) {
+              try {
+                frameToProcess.close();
+              } catch (e) {
+                // Ignore if already closed
+              }
+              isProcessingFrameRef.current = false;
+              return;
+            }
+
+            // Only resize when size changes
+            if (canvas.width !== frameToProcess.width || canvas.height !== frameToProcess.height) {
+              canvas.width = frameToProcess.width;
+              canvas.height = frameToProcess.height;
+            }
+
+            // Draw bitmap
+            try {
+              ctx.drawImage(frameToProcess, 0, 0);
+            } catch (error) {
+              console.error("Error drawing bitmap:", error);
+            } finally {
+              try {
+                frameToProcess.close();
+              } catch (e) {
+                // Ignore if already closed
+              }
+              isProcessingFrameRef.current = false;
+            }
+
+            // Initialize stream only once on first frame
+            if (!streamInitializedRef.current && videoRef.current && canvas) {
+              // Cancel any pending stream initialization
+              if (animationFrameIdRef.current !== null) {
+                cancelAnimationFrame(animationFrameIdRef.current);
+              }
+
+              // Use requestAnimationFrame just for stream setup to avoid blocking
+              animationFrameIdRef.current = requestAnimationFrame(() => {
+                if (!streamInitializedRef.current && canvasRef.current && videoRef.current) {
+                  streamRef.current = canvasRef.current.captureStream(TARGET_FPS);
+                  if (videoRef.current) {
+                    videoRef.current.srcObject = streamRef.current;
+                  }
+                  streamInitializedRef.current = true;
+                }
+              });
             }
           });
         }
@@ -281,6 +393,21 @@ const TestCamera = () => {
           videoRef.current.srcObject = null;
         }
 
+        // Clean up pending frame
+        if (pendingFrameRef.current) {
+          try {
+            pendingFrameRef.current.close();
+          } catch (e) {
+            // Ignore if already closed
+          }
+          pendingFrameRef.current = null;
+        }
+
+        // Reset performance refs
+        canvasContextRef.current = null;
+        isProcessingFrameRef.current = false;
+        lastFrameTimeRef.current = 0;
+
         // Reset stream initialization flag
         streamInitializedRef.current = false;
 
@@ -304,8 +431,8 @@ const TestCamera = () => {
   }, []);
 
   return (
-    <div className="flex flex-col items-center justify-center min-h-[60vh]">
-      <h1 className="text-2xl font-bold mb-6 text-gray-900">Test Camera</h1>
+    <div className="m-10 flex flex-col items-center justify-center min-h-[70vh]">
+      
 
       {/* Connection Error */}
       {connectionError && (
@@ -331,17 +458,14 @@ const TestCamera = () => {
 
       {/* Connecting Status */}
       {isConnecting && !connectionError && (
-        <div className="mb-4 px-6 py-4 rounded-lg bg-blue-50 border-2 border-blue-200 max-w-2xl w-full">
+        <div className=" mt-4 mb-4 px-6 py-4 rounded-lg bg-blue-50 border-2 border-blue-200 max-w-2xl w-full">
           <div className="flex items-center gap-3">
             <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-600"></div>
             <div>
               <p className="text-blue-800 font-semibold">
                 Connecting to driver server...
               </p>
-              <p className="text-blue-600 text-sm mt-1">
-                Please ensure the driver application is running on
-                http://localhost:8000
-              </p>
+              
             </div>
           </div>
         </div>
@@ -349,7 +473,7 @@ const TestCamera = () => {
 
       {/* Camera Preview */}
       {!isConnected || connectionError ? (
-        <div className="w-full max-w-lg aspect-video bg-gray-100 rounded-2xl shadow-lg border border-slate-200 flex items-center justify-center">
+        <div className="w-full max-w-lg h-[60vh] aspect-square bg-gray-100 rounded-2xl shadow-lg border border-slate-200 flex items-center justify-center">
           <div className="text-center text-gray-500">
             <div className="text-4xl mb-2">📷</div>
             <p className="font-medium">Camera feed unavailable</p>
@@ -363,14 +487,14 @@ const TestCamera = () => {
             ref={videoRef}
             autoPlay
             playsInline
-            className="rounded-2xl shadow-lg border border-slate-200 w-full max-w-lg aspect-video bg-black"
+            className="rounded-2xl shadow-lg border border-slate-200 w-full max-w-lg h-[60vh] aspect-square bg-black object-cover"
           />
         </>
       )}
 
       {isConnected && (
         <div className="mt-4 text-center text-green-600 font-medium">
-          ✓ Camera connected and streaming
+          Camera connected and streaming
         </div>
       )}
     </div>

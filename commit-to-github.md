@@ -66,3 +66,4 @@ If you get authentication errors:
 - Or use SSH keys
 - Or use GitHub Desktop for easier authentication
 
+

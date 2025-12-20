@@ -127,6 +127,8 @@ export default function Sidebar() {
     if (location.pathname === "/all-tests") return "All Tests";
     if (location.pathname === "/test-camera") return "Test Camera";
     if (location.pathname === "/new-test") return "New Semen Test";
+    if (location.pathname === "/instruction") return "Instruction of Use";
+    if (location.pathname === "/quality-control") return "New Quality Control Test";
     return null;
   };
 
@@ -153,8 +155,8 @@ export default function Sidebar() {
   };
 
   return (
-    <div className="w-[320px] bg-washed-grey border-r border-slate-100 flex flex-col ">
-      <Logo className="w-full" />
+    <div className="w-[320px] bg-washed-grey border-r border-slate-100 flex flex-col h-screen">
+      <Logo />
 
       <div className="px-2 space-y-1">
         <ActionButton
@@ -194,7 +196,7 @@ export default function Sidebar() {
       </div>
 
       <hr className="solid" />
-      <div className="px-2 space-y-1 flex-1">
+      <div className="px-2 space-y-1 flex-1 overflow-y-auto">
         <SidebarItem
           icon={<HousePlus size={20} />}
           text="Dashboard"
@@ -219,17 +221,11 @@ export default function Sidebar() {
           active={activeItem === "Buy Tests"}
           onClick={() => handleItemClick("Buy Tests")}
         /> */}
-        <hr className="solid" />
-        <SidebarItem
-          icon={<Trello size={20} />}
-          text="Instruction of Use"
-          active={activeItem === "Instruction of Use"}
-          onClick={() => handleItemClick("Instruction of Use")}
-        />
+        
+        </div>
       </div>
 
-      <SectionLabel label="Checkcells version x" />
-      <SectionLabel label="Last Calibration: 4/15/2025 16:23:02" />
-    </div>
+     
+    
   );
 }

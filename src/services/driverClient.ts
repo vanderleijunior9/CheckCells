@@ -281,6 +281,10 @@ class DriverClient {
             return;
         }
 
+        // Frame throttling at socket level to prevent queue buildup
+        let lastFrameTime = 0;
+        const MIN_FRAME_INTERVAL = 33; // ~30 FPS max (1000ms / 30fps = 33ms)
+
         try {
             this.socket.on("frame", async (arrayBuffer: ArrayBuffer) => {
                 if (!this.frameCallback || !this.socket) return;
@@ -290,11 +294,18 @@ class DriverClient {
                     return;
                 }
 
+                // Throttle at socket level - drop frames arriving too fast
+                const now = Date.now();
+                if (now - lastFrameTime < MIN_FRAME_INTERVAL) {
+                    return; // Drop frame to prevent queue buildup
+                }
+                lastFrameTime = now;
+
                 try {
                     const blob = new Blob([arrayBuffer], { type: "image/jpeg" });
                     const bitmap = await createImageBitmap(blob);
                     this.frameCallback(bitmap);
-                    bitmap.close();
+                    // Don't close here - let the callback handle it to avoid race conditions
                 } catch (err) {
                     console.error("DriverClient: frame decode/draw failed", err);
                 }
@@ -459,8 +470,10 @@ class DriverClient {
             let resolved = false;
             let timer: ReturnType<typeof setTimeout> | null = null;
             let eventListener: ((data: any) => void) | null = null;
-            let pollInterval: ReturnType<typeof setInterval> | null = null;
+            let pollTimeout: ReturnType<typeof setTimeout> | null = null;
             const startTime = Date.now();
+            let pollDelay = 200; // Start with 200ms for faster initial polling
+            let pollCount = 0;
 
             // Set up event listener
             eventListener = (data: any) => {
@@ -473,7 +486,7 @@ class DriverClient {
                 
                 // Clean up
                 if (timer) clearTimeout(timer);
-                if (pollInterval) clearInterval(pollInterval);
+                if (pollTimeout) clearTimeout(pollTimeout);
                 if (this.socket && eventListener) {
                     this.socket.off("video_data", eventListener);
                 }
@@ -497,7 +510,7 @@ class DriverClient {
             timer = setTimeout(() => {
                 if (!resolved) {
                     resolved = true;
-                    if (pollInterval) clearInterval(pollInterval);
+                    if (pollTimeout) clearTimeout(pollTimeout);
                     if (this.socket && eventListener) {
                         this.socket.off("video_data", eventListener);
                     }
@@ -505,11 +518,11 @@ class DriverClient {
                 }
             }, timeoutMs);
 
-            // Aggressive polling: request video data every 2 seconds
+            // Optimized request function with faster timeout
             const requestVideoData = () => {
                 if (resolved) return;
                 
-                this.emitWithResponse("get_video_data", null, 3000)
+                this.emitWithResponse("get_video_data", null, 1500) // Reduced from 3000ms for faster retries
                     .then((response: any) => {
                         if (resolved) return;
                         
@@ -519,7 +532,7 @@ class DriverClient {
                         if (response.content) {
                             resolved = true;
                             if (timer) clearTimeout(timer);
-                            if (pollInterval) clearInterval(pollInterval);
+                            if (pollTimeout) clearTimeout(pollTimeout);
                             if (this.socket && eventListener) {
                                 this.socket.off("video_data", eventListener);
                             }
@@ -528,19 +541,32 @@ class DriverClient {
                     })
                     .catch((error) => {
                         // Don't reject on individual request failures, keep polling
-                        console.log("get_video_data request failed, will retry:", error.message);
+                        // Only log non-timeout errors to reduce noise
+                        if (!error.message.includes("timeout")) {
+                            console.log("get_video_data request failed, will retry:", error.message);
+                        }
                     });
             };
 
             // Start immediate request
             requestVideoData();
             
-            // Poll every 2 seconds
-            pollInterval = setInterval(() => {
-                if (!resolved) {
-                    requestVideoData();
-                }
-            }, 2000);
+            // Adaptive polling: start fast (200ms), then exponential backoff up to 1000ms
+            const scheduleNextPoll = () => {
+                if (resolved) return;
+                
+                pollTimeout = setTimeout(() => {
+                    if (!resolved) {
+                        requestVideoData();
+                        pollCount++;
+                        // Exponential backoff: 200ms -> 400ms -> 800ms -> 1000ms (max)
+                        pollDelay = Math.min(200 * Math.pow(2, Math.floor(pollCount / 2)), 1000);
+                        scheduleNextPoll();
+                    }
+                }, pollDelay);
+            };
+            
+            scheduleNextPoll();
         });
     }
 }

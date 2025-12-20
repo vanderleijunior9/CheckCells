@@ -28,6 +28,19 @@ const CameraView = () => {
   const { setTestActive } = useTest();
   const { selectedOptions } = useFormOptions();
 
+  // Performance optimization refs
+  const canvasContextRef = useRef<CanvasRenderingContext2D | null>(null);
+  const isProcessingFrameRef = useRef(false);
+  const lastFrameTimeRef = useRef(0);
+  const pendingFrameRef = useRef<ImageBitmap | null>(null);
+  const isRecordingRef = useRef(false);
+  
+  // FPS constants
+  const TARGET_FPS = 30; // For display
+  const RECORDING_FPS = 15; // Lower FPS when recording to reduce load
+  const FRAME_INTERVAL = 1000 / TARGET_FPS;
+  const RECORDING_FRAME_INTERVAL = 1000 / RECORDING_FPS;
+
   const [isRecording, setIsRecording] = useState(false);
   const [uploadStatus, setUploadStatus] = useState<string>("");
   const [showPreview, setShowPreview] = useState(false);
@@ -82,70 +95,98 @@ const CameraView = () => {
         // Reset stream initialization flag
         streamInitializedRef.current = false;
 
-        // Set up frame callback to draw frames to canvas
+        // Set up frame callback to draw frames to canvas with performance optimizations
+        // Allow canvas updates even when video element isn't visible (e.g., during preview)
         driverClientRef.current.onFrame((bitmap) => {
-          if (!bitmap || !canvasRef.current || !videoRef.current || !driverClientRef.current) {
-            // Close bitmap if we can't use it
-            if (bitmap) {
-              try {
-                bitmap.close();
-              } catch (e) {
-                // Ignore if already closed
-              }
-            }
+          // Only require canvas and driver - videoRef is optional (might be hidden during preview)
+          if (!bitmap || !canvasRef.current || !driverClientRef.current) {
+            // Close bitmap if we can't use it - simplified error handling
+            try {
+              bitmap?.close();
+            } catch {}
             return;
           }
 
-          const canvas = canvasRef.current;
-          const ctx = canvas.getContext("2d", {
-            alpha: false,
-            desynchronized: true,
-          });
-
-          if (!ctx) {
-            // Close bitmap if we can't draw
+          const now = performance.now(); // Use performance.now() for better accuracy
+          const frameInterval = isRecordingRef.current ? RECORDING_FRAME_INTERVAL : FRAME_INTERVAL;
+          
+          // Throttle frames - only process if enough time has passed
+          if (now - lastFrameTimeRef.current < frameInterval) {
+            // Drop this frame to prevent queue buildup
             try {
               bitmap.close();
-            } catch (e) {
-              // Ignore if already closed
-            }
+            } catch {}
             return;
           }
 
-          // Set canvas size to match bitmap (only when size changes)
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-          }
-
-          // Draw bitmap to canvas immediately (synchronously) before bitmap is closed
+          // Close pending frame immediately (don't wait for async processing)
+          const previousPending = pendingFrameRef.current;
+          pendingFrameRef.current = bitmap;
           try {
-            ctx.drawImage(bitmap, 0, 0);
-          } catch (error) {
-            console.error("Error drawing bitmap:", error);
-          } finally {
-            // Close bitmap after drawing
-            try {
-              bitmap.close();
-            } catch (e) {
-              // Ignore if already closed
-            }
-          }
+            previousPending?.close();
+          } catch {}
 
-          // Initialize stream only once on first frame (can be async)
-          if (!streamInitializedRef.current && videoRef.current && canvas) {
-            // Cancel any pending stream initialization
-            if (animationFrameIdRef.current !== null) {
-              cancelAnimationFrame(animationFrameIdRef.current);
-            }
+          // Process immediately if not already processing
+          if (!isProcessingFrameRef.current) {
+            isProcessingFrameRef.current = true;
+            lastFrameTimeRef.current = now;
+            
+            // Single requestAnimationFrame - process immediately
+            requestAnimationFrame(() => {
+              const frameToProcess = pendingFrameRef.current;
+              pendingFrameRef.current = null;
+              isProcessingFrameRef.current = false;
 
-            // Use requestAnimationFrame just for stream setup to avoid blocking
-            animationFrameIdRef.current = requestAnimationFrame(() => {
-              if (!streamInitializedRef.current && canvasRef.current && videoRef.current) {
-                streamRef.current = canvasRef.current.captureStream(30); // 30 fps
-                if (videoRef.current) {
-                  videoRef.current.srcObject = streamRef.current;
+              if (!frameToProcess || !canvasRef.current) {
+                try {
+                  frameToProcess?.close();
+                } catch {}
+                return;
+              }
+
+              const canvas = canvasRef.current;
+              let ctx = canvasContextRef.current;
+              
+              // Cache context - only create once
+              if (!ctx) {
+                const context = canvas.getContext("2d", {
+                  alpha: false,
+                  desynchronized: true,
+                  willReadFrequently: false,
+                  imageSmoothingEnabled: false, // Disable smoothing for performance
+                });
+                if (context) {
+                  ctx = context as CanvasRenderingContext2D;
+                  canvasContextRef.current = ctx;
                 }
+              }
+
+              if (!ctx) {
+                try {
+                  frameToProcess.close();
+                } catch {}
+                return;
+              }
+
+              // Only resize when size changes
+              if (canvas.width !== frameToProcess.width || canvas.height !== frameToProcess.height) {
+                canvas.width = frameToProcess.width;
+                canvas.height = frameToProcess.height;
+              }
+
+              // Draw directly - no try/catch overhead in hot path
+              ctx.drawImage(frameToProcess, 0, 0);
+              try {
+                frameToProcess.close();
+              } catch {} // Close immediately after draw
+
+              // Stream initialization - only check once, do it synchronously if possible
+              // Only initialize stream if video element is available (not hidden during preview)
+              if (!streamInitializedRef.current && videoRef.current) {
+                const fps = isRecordingRef.current ? RECORDING_FPS : TARGET_FPS;
+                streamRef.current = canvas.captureStream(fps);
+                videoRef.current.srcObject = streamRef.current;
+                videoRef.current.play().catch(() => {});
                 streamInitializedRef.current = true;
               }
             });
@@ -209,6 +250,21 @@ const CameraView = () => {
           videoRef.current.srcObject = null;
         }
 
+        // Clean up pending frame
+        if (pendingFrameRef.current) {
+          try {
+            pendingFrameRef.current.close();
+          } catch (e) {
+            // Ignore if already closed
+          }
+          pendingFrameRef.current = null;
+        }
+
+        // Reset performance refs
+        canvasContextRef.current = null;
+        isProcessingFrameRef.current = false;
+        lastFrameTimeRef.current = 0;
+
         // Reset stream initialization flag
         streamInitializedRef.current = false;
 
@@ -230,6 +286,76 @@ const CameraView = () => {
       }
     };
   }, []); // Only run once on mount - navigate is stable and doesn't need to be a dependency
+
+  // Monitor and maintain stream to prevent black screen - optimized for performance
+  useEffect(() => {
+    if (!isConnected || showPreview || showFinalPreview) return;
+
+    let lastCheckTime = 0;
+    const MIN_CHECK_INTERVAL = 50; // Minimum 50ms between checks (20 checks/sec max)
+    
+    const checkStream = () => {
+      const now = performance.now();
+      if (now - lastCheckTime < MIN_CHECK_INTERVAL) return;
+      lastCheckTime = now;
+      
+      if (!videoRef.current || !canvasRef.current) return;
+      
+      const currentStream = videoRef.current.srcObject as MediaStream | null;
+      
+      // Quick check - avoid expensive operations if stream is valid
+      if (currentStream) {
+        const tracks = currentStream.getTracks();
+        if (tracks.length > 0) {
+          // Only check first track - if it's live, stream is good
+          if (tracks[0].readyState === 'live') {
+            // Stream is good, just ensure it's playing
+            if (videoRef.current.paused) {
+              videoRef.current.play().catch(() => {});
+            }
+            return; // Early exit - no need to recreate
+          }
+        }
+      }
+      
+      // Only recreate if absolutely necessary
+      const expectedFPS = isRecordingRef.current ? RECORDING_FPS : TARGET_FPS;
+      const oldStream = streamRef.current;
+      const newStream = canvasRef.current.captureStream(expectedFPS);
+      
+      videoRef.current.srcObject = newStream;
+      streamRef.current = newStream;
+      streamInitializedRef.current = true;
+      
+      // Wait for video element to process new stream before playing
+      requestAnimationFrame(() => {
+        if (videoRef.current && videoRef.current.srcObject === newStream) {
+          videoRef.current.play().catch((error) => {
+            // Only log if it's not an AbortError (expected when stream is switched)
+            if (error.name !== 'AbortError') {
+              // Silently ignore AbortError in stream monitor
+            }
+          });
+        }
+      });
+      
+      // Cleanup old stream asynchronously
+      if (oldStream && oldStream !== newStream) {
+        oldStream.getTracks().forEach(track => {
+          if (track.readyState !== 'ended') track.stop();
+        });
+      }
+    };
+
+    // Adaptive interval - less frequent when stable (reduced from 10ms to 100ms when recording)
+    const baseInterval = isRecording ? 100 : 500;
+    const intervalId = setInterval(checkStream, baseInterval);
+    
+    // Initial check
+    checkStream();
+    
+    return () => clearInterval(intervalId);
+  }, [isConnected, showPreview, showFinalPreview, isRecording]);
 
   const handleRetryConnection = async () => {
     if (!driverClientRef.current) {
@@ -259,70 +385,98 @@ const CameraView = () => {
       // Reset stream initialization flag
       streamInitializedRef.current = false;
 
-      // Set up frame callback
+      // Set up frame callback with performance optimizations
+      // Allow canvas updates even when video element isn't visible (e.g., during preview)
       driverClientRef.current.onFrame((bitmap) => {
-        if (!bitmap || !canvasRef.current || !videoRef.current) {
-          // Close bitmap if we can't use it
-          if (bitmap) {
-            try {
-              bitmap.close();
-            } catch (e) {
-              // Ignore if already closed
-            }
-          }
+        // Only require canvas and driver - videoRef is optional (might be hidden during preview)
+        if (!bitmap || !canvasRef.current || !driverClientRef.current) {
+          // Close bitmap if we can't use it - simplified error handling
+          try {
+            bitmap?.close();
+          } catch {}
           return;
         }
 
-        const canvas = canvasRef.current;
-        const ctx = canvas.getContext("2d", {
-          alpha: false,
-          desynchronized: true,
-        });
-
-        if (!ctx) {
-          // Close bitmap if we can't draw
+        const now = performance.now(); // Use performance.now() for better accuracy
+        const frameInterval = isRecordingRef.current ? RECORDING_FRAME_INTERVAL : FRAME_INTERVAL;
+        
+        // Throttle frames - only process if enough time has passed
+        if (now - lastFrameTimeRef.current < frameInterval) {
+          // Drop this frame to prevent queue buildup
           try {
             bitmap.close();
-          } catch (e) {
-            // Ignore if already closed
-          }
+          } catch {}
           return;
         }
 
-        // Set canvas size to match bitmap (only when size changes)
-        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-          canvas.width = bitmap.width;
-          canvas.height = bitmap.height;
-        }
-
-        // Draw bitmap to canvas immediately (synchronously) before bitmap is closed
+        // Close pending frame immediately (don't wait for async processing)
+        const previousPending = pendingFrameRef.current;
+        pendingFrameRef.current = bitmap;
         try {
-          ctx.drawImage(bitmap, 0, 0);
-        } catch (error) {
-          console.error("Error drawing bitmap:", error);
-        } finally {
-          // Close bitmap after drawing
-          try {
-            bitmap.close();
-          } catch (e) {
-            // Ignore if already closed
-          }
-        }
+          previousPending?.close();
+        } catch {}
 
-        // Initialize stream only once on first frame (can be async)
-        if (!streamInitializedRef.current && videoRef.current && canvas) {
-          // Cancel any pending stream initialization
-          if (animationFrameIdRef.current !== null) {
-            cancelAnimationFrame(animationFrameIdRef.current);
-          }
+        // Process immediately if not already processing
+        if (!isProcessingFrameRef.current) {
+          isProcessingFrameRef.current = true;
+          lastFrameTimeRef.current = now;
+          
+          // Single requestAnimationFrame - process immediately
+          requestAnimationFrame(() => {
+            const frameToProcess = pendingFrameRef.current;
+            pendingFrameRef.current = null;
+            isProcessingFrameRef.current = false;
 
-          // Use requestAnimationFrame just for stream setup to avoid blocking
-          animationFrameIdRef.current = requestAnimationFrame(() => {
-            if (!streamInitializedRef.current && canvasRef.current && videoRef.current) {
-              streamRef.current = canvasRef.current.captureStream(30); // 30 fps
-              if (videoRef.current) {
-                videoRef.current.srcObject = streamRef.current;
+            if (!frameToProcess || !canvasRef.current) {
+              try {
+                frameToProcess?.close();
+              } catch {}
+              return;
+            }
+
+            const canvas = canvasRef.current;
+            let ctx = canvasContextRef.current;
+            
+            // Cache context - only create once
+            if (!ctx) {
+              const context = canvas.getContext("2d", {
+                alpha: false,
+                desynchronized: true,
+                willReadFrequently: false,
+                imageSmoothingEnabled: false, // Disable smoothing for performance
+              });
+              if (context) {
+                ctx = context as CanvasRenderingContext2D;
+                canvasContextRef.current = ctx;
               }
+            }
+
+            if (!ctx) {
+              try {
+                frameToProcess.close();
+              } catch {}
+              return;
+            }
+
+            // Only resize when size changes
+            if (canvas.width !== frameToProcess.width || canvas.height !== frameToProcess.height) {
+              canvas.width = frameToProcess.width;
+              canvas.height = frameToProcess.height;
+            }
+
+            // Draw directly - no try/catch overhead in hot path
+            ctx.drawImage(frameToProcess, 0, 0);
+            try {
+              frameToProcess.close();
+            } catch {} // Close immediately after draw
+
+            // Stream initialization - only check once, do it synchronously if possible
+            // Only initialize stream if video element is available (not hidden during preview)
+            if (!streamInitializedRef.current && videoRef.current) {
+              const fps = isRecordingRef.current ? RECORDING_FPS : TARGET_FPS;
+              streamRef.current = canvas.captureStream(fps);
+              videoRef.current.srcObject = streamRef.current;
+              videoRef.current.play().catch(() => {});
               streamInitializedRef.current = true;
             }
           });
@@ -357,6 +511,7 @@ const CameraView = () => {
           console.error("Error stopping recording on cancel:", error);
           // Force stop even if there's an error
           setIsRecording(false);
+          isRecordingRef.current = false;
         }
       }
       
@@ -382,13 +537,14 @@ const CameraView = () => {
 
   const handleAcceptRecording = async () => {
     if (recordedBlob) {
-      // Store the video locally, don't upload to API yet
-      setAcceptedVideos((prev) => [...prev, recordedBlob]);
-      setUploadStatus(`View accepted! Total: ${recordedCount + 1}/${MAX_VIEWS} views`);
-
-      setShowPreview(false);
+      // Batch state updates for better performance
       const newCount = recordedCount + 1;
+      
+      // Use functional updates to batch
+      setAcceptedVideos((prev) => [...prev, recordedBlob]);
       setRecordedCount(newCount);
+      setShowPreview(false);
+      setUploadStatus(`View accepted! Total: ${newCount}/${MAX_VIEWS} views`);
 
       // Clean up preview URL and blob
       if (previewUrl) {
@@ -396,6 +552,13 @@ const CameraView = () => {
         setPreviewUrl("");
       }
       setRecordedBlob(null);
+
+      // Reset stream initialization flag so stream can be re-created when "Record Another View" is clicked
+      streamInitializedRef.current = false;
+
+      // DON'T restore stream here - camera will be hidden
+      // Canvas will continue receiving frames in background (for next recording)
+      // Camera view will be shown when "Record Another View" is clicked
 
       // View-based logic:
       // - If max views reached, show final preview
@@ -424,39 +587,95 @@ const CameraView = () => {
     setUploadStatus("");
   };
 
-  const handleRecordAnother = () => {
+  const handleRecordAnother = async () => {
     setShowRecordAnotherPrompt(false);
-    setUploadStatus("");
+    setUploadStatus("Starting camera...");
 
     // Clean up previous recording state
     setRecordedBlob(null);
     setPreviewUrl("");
     setShowPreview(false);
 
-    // Restart the video element to ensure it displays the camera feed
-    // Use a small delay to ensure state updates are complete
-    setTimeout(() => {
-      if (videoRef.current) {
-        // If we have a stream, ensure it's assigned and playing
-        if (streamRef.current) {
-          if (videoRef.current.srcObject !== streamRef.current) {
-            videoRef.current.srcObject = streamRef.current;
-          }
-          // Reload and play the video
-          videoRef.current.load();
-          videoRef.current.play().catch((error) => {
-            console.warn("Error playing video after record another:", error);
-          });
-        } else if (isConnected && driverClientRef.current) {
-          // Stream might have been lost, but connection is still active
-          // The onFrame callback should reinitialize it, but force a reload
-          videoRef.current.load();
-          videoRef.current.play().catch((error) => {
-            console.warn("Error playing video after record another:", error);
-          });
-        }
+    // Ensure camera feed is running for the next recording
+    if (driverClientRef.current && isConnected) {
+      try {
+        // Start camera feed if not already running
+        await driverClientRef.current.startCameraFeed();
+      } catch (error) {
+        // Camera feed might already be running, that's okay
+        console.log("Camera feed already running or error starting:", error);
       }
-    }, 100);
+    }
+
+    // Wait for React to re-mount and ensure at least one frame has been drawn
+    await new Promise(resolve => setTimeout(resolve, 100));
+
+    // Wait for video element to be fully mounted and ready
+    // Use triple requestAnimationFrame to ensure React has finished rendering
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (canvasRef.current && videoRef.current) {
+            const oldStream = streamRef.current;
+            
+            // If canvas has dimensions, create stream after small delay to avoid race conditions
+            const canvas = canvasRef.current;
+            if (canvas.width > 0 && canvas.height > 0) {
+              // Small delay to let any pending frame draws complete (avoids canvas clearing race condition)
+              setTimeout(() => {
+                if (canvasRef.current && videoRef.current) {
+                  // Always create fresh display stream to ensure continuity
+                  const newDisplayStream = canvasRef.current.captureStream(TARGET_FPS);
+                  videoRef.current.srcObject = newDisplayStream;
+                  streamRef.current = newDisplayStream;
+                  streamInitializedRef.current = true;
+                  
+                  // Clear upload status
+                  setUploadStatus("");
+                  
+                  // Ensure video plays with retry mechanism
+                  const tryPlay = () => {
+                    if (videoRef.current && videoRef.current.srcObject === newDisplayStream) {
+                      videoRef.current.play().catch((error) => {
+                        // Only log if it's not an AbortError (expected when stream is switched)
+                        if (error.name !== 'AbortError') {
+                          // Retry after short delay
+                          setTimeout(tryPlay, 100);
+                        }
+                      });
+                    }
+                  };
+                  tryPlay();
+                  
+                  // Cleanup old stream
+                  if (oldStream && oldStream !== newDisplayStream) {
+                    oldStream.getTracks().forEach(track => {
+                      if (track.readyState !== 'ended') track.stop();
+                    });
+                  }
+                }
+              }, 50); // Delay to let frame callback finish any pending draws
+            } else {
+              // Canvas not ready, retry after delay
+              console.warn("Canvas not ready, retrying stream creation");
+              setTimeout(() => {
+                if (canvasRef.current && videoRef.current && canvasRef.current.width > 0) {
+                  const newDisplayStream = canvasRef.current.captureStream(TARGET_FPS);
+                  videoRef.current.srcObject = newDisplayStream;
+                  streamRef.current = newDisplayStream;
+                  streamInitializedRef.current = true;
+                  setUploadStatus("");
+                  videoRef.current.play().catch(() => {});
+                }
+              }, 200);
+            }
+          } else {
+            // Elements not ready, clear status
+            setUploadStatus("");
+          }
+        });
+      });
+    });
   };
 
   const handleFinishRecording = () => {
@@ -500,13 +719,6 @@ const CameraView = () => {
       setUploadStatus("Storing videos...");
       const videoReferences: string[] = [];
       const baseTimestamp = Date.now(); // Use single timestamp for all videos in this batch
-      
-      console.log("📹 Storing videos to IndexedDB:", {
-        testId: formData.testId,
-        videoCount: acceptedVideos.length,
-        timestamp: baseTimestamp,
-        testIdFormat: typeof formData.testId
-      });
       
       for (let i = 0; i < acceptedVideos.length; i++) {
         const blob = acceptedVideos[i];
@@ -641,18 +853,28 @@ const CameraView = () => {
       
       // Start video data request and stop recording in parallel
       const videoDataPromise = driverClientRef.current.waitForVideoDataAggressive(50000);
-      const stopPromise = driverClientRef.current.stopRecording(15000).catch((e) => {
-        console.warn("stop_recording response timeout (non-blocking):", e);
+      
+      // Start stopRecording but don't wait for it - video data can arrive via events
+      // This allows us to proceed immediately when video_data event arrives (~2-3s)
+      // Fire-and-forget: we don't need to wait for stopRecording response
+      void driverClientRef.current.stopRecording(30000).catch((e) => {
+        // More informative message - timeout is expected for slow processing
+        if (e.message && e.message.includes("timeout")) {
+          console.log("stop_recording taking longer than expected, continuing to wait for video data...");
+        } else {
+          console.warn("stop_recording error:", e);
+        }
       });
       
-      await stopPromise;
+      // Proceed immediately to video data retrieval
+      // Video data often arrives via events faster than stopRecording response
       setUploadStatus("Processing video... Please wait.");
       
-      // Try fast path (10s), fallback to full wait (50s)
+      // Try fast path (5s), fallback to full wait (50s)
       const videoData = await Promise.race([
         videoDataPromise,
         new Promise<ArrayBuffer>((_, reject) => 
-          setTimeout(() => reject(new Error("Fast timeout")), 10000)
+          setTimeout(() => reject(new Error("Fast timeout")), 5000)
         )
       ]).catch(() => {
         setUploadStatus("Video processing taking longer... Please wait.");
@@ -663,9 +885,50 @@ const CameraView = () => {
       const blob = new Blob([videoData], { type: "video/mp4" });
       setRecordedBlob(blob);
       setPreviewUrl(URL.createObjectURL(blob));
-      setShowPreview(true);
+      
+      // SEAMLESS STREAM SWITCHING: Create display stream BEFORE state updates
+      // This ensures stream is ready before React re-renders
+      if (canvasRef.current && videoRef.current) {
+        const oldRecordingStream = streamRef.current;
+        
+        // Create new display stream first (maintains continuity)
+        const newDisplayStream = canvasRef.current.captureStream(TARGET_FPS);
+        
+        // Switch video element to new stream immediately (before state updates)
+        videoRef.current.srcObject = newDisplayStream;
+        streamRef.current = newDisplayStream;
+        streamInitializedRef.current = true;
+        
+        // Stop old recording stream tracks asynchronously (if different)
+        if (oldRecordingStream && oldRecordingStream !== newDisplayStream) {
+          requestAnimationFrame(() => {
+            oldRecordingStream.getTracks().forEach(track => {
+              if (track.readyState !== 'ended') {
+                track.stop();
+              }
+            });
+          });
+        }
+      }
+      
+      // Update state after stream is set (prevents play() interruption)
       setIsRecording(false);
+      isRecordingRef.current = false;
       setUploadStatus("");
+      setShowPreview(true);
+      
+      // Ensure video plays after React has finished rendering
+      // Use requestAnimationFrame to ensure DOM is stable
+      requestAnimationFrame(() => {
+        if (videoRef.current && videoRef.current.srcObject === streamRef.current) {
+          videoRef.current.play().catch((error) => {
+            // Only log if it's not an AbortError (expected when element is removed/changed)
+            if (error.name !== 'AbortError') {
+              console.warn("Error playing video after stopping recording:", error);
+            }
+          });
+        }
+      });
     } catch (error) {
       console.error("Error stopping recording:", error);
       const errorMessage = error instanceof Error ? error.message : "Failed to stop recording";
@@ -676,6 +939,47 @@ const CameraView = () => {
           : `Failed to get video data: ${errorMessage}`
       );
       setIsRecording(false);
+      isRecordingRef.current = false;
+      
+      // Restore higher FPS stream even on error - use seamless switching
+      if (canvasRef.current && videoRef.current) {
+        try {
+          const oldStream = streamRef.current;
+          
+          // Create new display stream first
+          const newDisplayStream = canvasRef.current.captureStream(TARGET_FPS);
+          
+          // Switch to new stream immediately
+          videoRef.current.srcObject = newDisplayStream;
+          streamRef.current = newDisplayStream;
+          streamInitializedRef.current = true;
+          
+          // Stop old stream asynchronously
+          if (oldStream && oldStream !== newDisplayStream) {
+            requestAnimationFrame(() => {
+              oldStream.getTracks().forEach(track => {
+                if (track.readyState !== 'ended') {
+                  track.stop();
+                }
+              });
+            });
+          }
+          
+          // Ensure video plays after DOM is stable
+          requestAnimationFrame(() => {
+            if (videoRef.current && videoRef.current.srcObject === streamRef.current) {
+              videoRef.current.play().catch((error) => {
+                // Only log if it's not an AbortError (expected when element is removed/changed)
+                if (error.name !== 'AbortError') {
+                  console.warn("Error playing video after recording error:", error);
+                }
+              });
+            }
+          });
+        } catch (e) {
+          console.warn("Error restoring stream after recording error:", e);
+        }
+      }
     }
   };
 
@@ -708,10 +1012,15 @@ const CameraView = () => {
     }
 
     // Ensure any previous recording cleanup is complete
-    // Wait a bit if we just stopped a recording
     if (recordingTimeoutRef.current) {
       clearTimeout(recordingTimeoutRef.current);
       recordingTimeoutRef.current = null;
+    }
+
+    // Ensure canvas is ready before proceeding
+    if (!canvasRef.current || !videoRef.current) {
+      setUploadStatus("Camera not ready. Please wait...");
+      return;
     }
 
     try {
@@ -729,9 +1038,8 @@ const CameraView = () => {
         return;
       }
       
-      // Use "plain" if Plain Sample is selected, otherwise "sample"
-      // Driver expects: sample (sampleType) and filename (full_filename)
-      const sample = isPlainSample ? "plain" : "sample";
+      // Use "plain" for all sample types (backend only accepts "plain" for now)
+      const sample = "plain";
       
       // Validate sample parameter
       if (sample !== "plain" && sample !== "sample") {
@@ -739,11 +1047,54 @@ const CameraView = () => {
         return;
       }
 
+      // SEAMLESS STREAM SWITCHING: Create new stream BEFORE stopping old one
+      const oldStream = streamRef.current;
+      let newStream: MediaStream | null = null;
+      
+      // Create new recording stream immediately (seamless switch)
+      if (canvasRef.current) {
+        newStream = canvasRef.current.captureStream(RECORDING_FPS);
+      }
+
       // Start recording through driver - DO NOT set state until successful
       await driverClientRef.current.startRecording({ sample, filename });
       
       // Only set recording state after successful start
       setIsRecording(true);
+      isRecordingRef.current = true;
+      
+      // Switch to new stream immediately (no delay)
+      if (newStream && videoRef.current && canvasRef.current) {
+        // Switch video element to new stream first (maintains continuity)
+        videoRef.current.srcObject = newStream;
+        streamRef.current = newStream;
+        streamInitializedRef.current = true;
+        
+        // Wait for video element to process new stream before playing
+        // This prevents AbortError from interrupting play() call
+        requestAnimationFrame(() => {
+          if (videoRef.current && videoRef.current.srcObject === newStream) {
+            videoRef.current.play().catch((error) => {
+              // Only log if it's not an AbortError (expected when stream is switched)
+              if (error.name !== 'AbortError') {
+                console.warn("Error playing video after stream switch:", error);
+              }
+            });
+          }
+        });
+        
+        // Now stop old stream tracks (if different from new stream)
+        if (oldStream && oldStream !== newStream) {
+          // Stop old stream tracks asynchronously to avoid blocking
+          requestAnimationFrame(() => {
+            oldStream.getTracks().forEach(track => {
+              if (track.readyState !== 'ended') {
+                track.stop();
+              }
+            });
+          });
+        }
+      }
       
       // Clear any existing timeout
       if (recordingTimeoutRef.current) {
@@ -759,6 +1110,7 @@ const CameraView = () => {
             console.error("Error in timeout stopRecording:", error);
             // Ensure state is reset even on error
             setIsRecording(false);
+            isRecordingRef.current = false;
             setUploadStatus("Failed to stop recording. Please try again.");
           }
         }
@@ -770,6 +1122,7 @@ const CameraView = () => {
       
       // Reset recording state on error (should already be false, but ensure it)
       setIsRecording(false);
+      isRecordingRef.current = false;
       
       // Handle specific error types with better messages
       if (errorMessage.includes("Socket is not connected") || errorMessage.includes("not connected")) {
@@ -808,39 +1161,9 @@ const CameraView = () => {
           : "Camera Live View"}
       </h1>
 
-      {/* View Counter */}
-      {!showRecordAnotherPrompt && !showPreview && (
-        <div className="mb-2 text-gray-600 text-sm font-medium">
-          <div>
-            Views recorded: {recordedCount}/{MAX_VIEWS}
-          </div>
-          {isPlainSample && recordedCount > 0 && (
-            <div
-              className={`mt-1 ${
-                recordedCount >= MIN_VIEWS_PLAIN_SAMPLE
-                  ? "text-green-600"
-                  : "text-orange-600"
-              }`}
-            >
-              {recordedCount < MIN_VIEWS_PLAIN_SAMPLE
-                ? `Need ${MIN_VIEWS_PLAIN_SAMPLE - recordedCount} more view(s) for Plain Sample`
-                : "Minimum views met for Plain Sample"}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Recording Indicator */}
-      {isRecording && (
-        <div className="mb-4 bg-red-600 text-white px-4 py-2 rounded-lg flex items-center gap-3">
-          <div className="w-3 h-3 bg-white rounded-full animate-pulse"></div>
-          <span className="font-semibold">Recording...</span>
-        </div>
-      )}
-
       {/* Connection Error */}
       {connectionError && (
-        <div className="mb-4 px-6 py-4 rounded-lg bg-red-50 border-2 border-red-200 max-w-2xl">
+        <div className="flex justify-center mb-4 px-6 py-4 rounded-lg bg-red-50 border-2 border-red-200 max-w-2xl">
           <div className="flex items-start gap-3">
             <div className="text-red-600 text-2xl">⚠️</div>
             <div className="flex-1">
@@ -868,13 +1191,12 @@ const CameraView = () => {
 
       {/* Connecting Status */}
       {isConnecting && !connectionError && (
-        <div className="mb-4 px-6 py-4 rounded-lg bg-blue-50 border-2 border-blue-200 max-w-2xl">
+        <div className="flex justify-center mb-4 px-6 py-4 rounded-lg bg-blue-50 border-2 border-blue-200 max-w-2xl">
           <div className="flex items-center gap-3">
             <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-600"></div>
             <div>
-              <p className="text-blue-800 font-semibold">Connecting to driver server...</p>
-              <p className="text-blue-600 text-sm mt-1">
-                Please ensure the driver application is running on http://localhost:8000
+              <p className="text-blue-800 font-semibold">
+                Connecting to driver server...
               </p>
             </div>
           </div>
@@ -884,14 +1206,19 @@ const CameraView = () => {
       {/* Upload Status */}
       {uploadStatus && (
         <div
-          className={`mb-4 px-4 py-2 rounded-lg ${
+          className={`mb-4 px-4 py-2 rounded-lg flex items-center gap-2 ${
             uploadStatus.includes("success")
               ? "bg-green-100 text-green-700"
               : uploadStatus.includes("failed")
               ? "bg-red-100 text-red-700"
+              : uploadStatus.includes("Starting camera")
+              ? "bg-blue-100 text-blue-700"
               : "bg-blue-100 text-blue-700"
           }`}
         >
+          {uploadStatus.includes("Starting camera") && (
+            <div className="animate-spin rounded-full h-4 w-4 border-2 border-blue-700 border-t-transparent"></div>
+          )}
           {uploadStatus}
         </div>
       )}
@@ -1017,6 +1344,7 @@ const CameraView = () => {
           </div>
         </div>
       ) : showRecordAnotherPrompt ? (
+        // Show only the prompt message, no camera view
         <div className="w-full max-w-lg">
           <div className="bg-green-50 border border-green-200 rounded-xl p-8 text-center">
             <div className="text-6xl mb-4">✓</div>
@@ -1042,14 +1370,16 @@ const CameraView = () => {
           </div>
         </div>
       ) : showPreview ? (
-        <div className="w-full max-w-lg">
-          <video
-            src={previewUrl}
-            controls
-            autoPlay
-            loop
-            className="rounded-2xl shadow-lg border border-slate-200 w-full aspect-video bg-black"
-          />
+        <div className="w-full flex flex-col items-center">
+          <div className="flex justify-center w-full">
+            <video
+              src={previewUrl}
+              controls
+              autoPlay
+              loop
+              className="rounded-2xl shadow-lg border border-slate-200 h-[75vh] bg-black max-w-full"
+            />
+          </div>
           <div className="mt-4 bg-blue-50 border border-blue-200 rounded-lg p-4">
             <p className="text-blue-800 font-medium mb-2">
               Review your recording
@@ -1061,7 +1391,7 @@ const CameraView = () => {
           </div>
         </div>
       ) : !isConnected || connectionError ? (
-        <div className="w-full max-w-lg aspect-video bg-gray-100 rounded-2xl shadow-lg border border-slate-200 flex items-center justify-center">
+        <div className="w-full h-[75vh] bg-gray-100 rounded-2xl shadow-lg border border-slate-200 flex items-center justify-center">
           <div className="text-center text-gray-500">
             <div className="text-4xl mb-2">📷</div>
             <p className="font-medium">Camera feed unavailable</p>
@@ -1071,12 +1401,35 @@ const CameraView = () => {
       ) : (
         <>
           <canvas ref={canvasRef} style={{ display: 'none' }} />
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            className="rounded-2xl shadow-lg border border-slate-200 w-full max-w-lg aspect-video bg-black"
-          />
+          <div className="relative flex justify-center">
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              className="rounded-2xl shadow-lg border border-slate-200 h-[75vh]  bg-black"
+            />
+            {/* View Counter Overlay */}
+            {!showPreview && (
+              <div className="absolute top-4 left-4 bg-black/70 text-white px-4 py-2 rounded-lg text-sm font-medium">
+                <div>
+                  Views recorded: {recordedCount}/{MAX_VIEWS}
+                </div>
+                {isPlainSample && recordedCount > 0 && (
+                  <div
+                    className={`mt-1 ${
+                      recordedCount >= MIN_VIEWS_PLAIN_SAMPLE
+                        ? "text-green-400"
+                        : "text-orange-400"
+                    }`}
+                  >
+                    {recordedCount < MIN_VIEWS_PLAIN_SAMPLE
+                      ? `Need ${MIN_VIEWS_PLAIN_SAMPLE - recordedCount} more view(s) for Plain Sample`
+                      : "Minimum views met for Plain Sample"}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </>
       )}
 
